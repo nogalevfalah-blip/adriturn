@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+dist/
+build/client/
+build/controller/
+*.spec.bak
+data/state.json.lock
+data/state.json.tmp
