@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -26,6 +26,26 @@ from shared.theme import COLORS, FONT_BODY, FONT_DISPLAY, app_stylesheet, load_f
 from shared.titlebar import TitleBar
 
 SHARED_USER_MARKER = "ask"
+FREE_TEXT_MARKER = "✎ אחר..."
+
+
+class DropdownLineEdit(QLineEdit):
+    """A combo box's line edit, subclassed (not monkeypatched) so the click
+    override actually reaches Qt's dispatch — PySide6 only honors instance-
+    level virtual-method overrides on objects constructed in Python; a plain
+    combo.lineEdit() is created internally in C++ and silently ignores them.
+    Read-only: any click opens the combo's popup. Not read-only (free-text
+    mode): clicks behave like a normal text field."""
+
+    def __init__(self, combo: QComboBox):
+        super().__init__()
+        self._combo = combo
+
+    def mousePressEvent(self, event):
+        if self.isReadOnly():
+            self._combo.showPopup()
+        else:
+            super().mousePressEvent(event)
 
 
 class NameDialog(QDialog, FramelessResizeMixin):
@@ -235,14 +255,19 @@ class ClientWindow(QWidget, FramelessResizeMixin):
         combo.setLayoutDirection(Qt.RightToLeft)
         combo.addItem("")
         combo.addItems(items)
+        combo.addItem(FREE_TEXT_MARKER)
 
         # A closed (non-editable) QComboBox ignores setAlignment for its
         # current-value text on most styles — the standard workaround is a
-        # read-only editable line edit, which does honor alignment.
+        # read-only editable line edit, which does honor alignment. Use our
+        # own subclass (see DropdownLineEdit) rather than the auto-created
+        # one, so its click override is actually respected.
         combo.setEditable(True)
-        combo.lineEdit().setReadOnly(True)
-        combo.lineEdit().setAlignment(Qt.AlignRight | Qt.AlignAbsolute)
-        combo.lineEdit().setCursor(Qt.PointingHandCursor)
+        line_edit = DropdownLineEdit(combo)
+        combo.setLineEdit(line_edit)
+        line_edit.setReadOnly(True)
+        line_edit.setAlignment(Qt.AlignRight | Qt.AlignAbsolute)
+        line_edit.setCursor(Qt.PointingHandCursor)
 
         combo.setStyleSheet(
             f"""
@@ -276,41 +301,36 @@ class ClientWindow(QWidget, FramelessResizeMixin):
         combo.resizeEvent = lambda event, c=combo: (QComboBox.resizeEvent(c, event), position_arrow())
         position_arrow()
 
-        # A single click anywhere on the box opens the dropdown; a double
-        # click instead switches the box to free text, for a value that
-        # isn't in the list. A short timer disambiguates the two, the same
-        # way any single-vs-double-click UI does (open only fires if a
-        # second click doesn't arrive in time).
-        open_timer = QTimer(combo)
-        open_timer.setSingleShot(True)
-        open_timer.setInterval(QApplication.doubleClickInterval())
-        open_timer.timeout.connect(combo.showPopup)
+        # The line edit's own click handling is on DropdownLineEdit above.
+        # This covers the combo box itself, for a click landing outside the
+        # line edit's own rect (its border/padding) — combo was constructed
+        # directly in Python, so an instance-level override here does work.
+        def combo_press(event, c=combo):
+            if line_edit.isReadOnly():
+                c.showPopup()
+            else:
+                QComboBox.mousePressEvent(c, event)
 
-        def start_open_timer(event=None):
-            if combo.lineEdit().isReadOnly():
-                open_timer.start()
+        combo.mousePressEvent = combo_press
 
-        def enter_free_text(event=None):
-            open_timer.stop()
-            combo.lineEdit().setReadOnly(False)
-            combo.lineEdit().setCursor(Qt.IBeamCursor)
-            combo.lineEdit().selectAll()
-            combo.lineEdit().setFocus()
+        def enter_free_text():
+            line_edit.setReadOnly(False)
+            line_edit.clear()
+            line_edit.setCursor(Qt.IBeamCursor)
+            line_edit.setFocus()
 
         def exit_free_text():
-            combo.lineEdit().setReadOnly(True)
-            combo.lineEdit().setCursor(Qt.PointingHandCursor)
+            line_edit.setReadOnly(True)
+            line_edit.setCursor(Qt.PointingHandCursor)
             self._update_button_state()
 
-        # Bound on both the combo box itself and its line edit, so every
-        # part of the box (not just the narrow drop-down arrow strip) is
-        # a valid click target.
-        combo.mousePressEvent = start_open_timer
-        combo.mouseDoubleClickEvent = enter_free_text
-        combo.lineEdit().mousePressEvent = start_open_timer
-        combo.lineEdit().mouseDoubleClickEvent = enter_free_text
-        combo.lineEdit().editingFinished.connect(exit_free_text)
-        combo.lineEdit().textChanged.connect(lambda text: self._update_button_state())
+        def on_item_activated(index, c=combo):
+            if c.itemText(index) == FREE_TEXT_MARKER:
+                enter_free_text()
+
+        combo.activated.connect(on_item_activated)
+        line_edit.editingFinished.connect(exit_free_text)
+        line_edit.textChanged.connect(lambda text: self._update_button_state())
 
         return combo
 
