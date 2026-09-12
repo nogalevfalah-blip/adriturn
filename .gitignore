@@ -1,6 +1,8 @@
 __pycache__/
 *.pyc
 dist/
+dist.rar
+*.rar
 build/client/
 build/controller/
 *.spec.bak
