@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -276,19 +276,53 @@ class ClientWindow(QWidget, FramelessResizeMixin):
         combo.resizeEvent = lambda event, c=combo: (QComboBox.resizeEvent(c, event), position_arrow())
         position_arrow()
 
-        # A read-only line edit doesn't open the popup on its own the way a
-        # closed combo box normally does — make a click anywhere on the box
-        # open the list, not just the narrow drop-down arrow strip.
-        combo.lineEdit().mousePressEvent = lambda event, c=combo: c.showPopup()
+        # A single click anywhere on the box opens the dropdown; a double
+        # click instead switches the box to free text, for a value that
+        # isn't in the list. A short timer disambiguates the two, the same
+        # way any single-vs-double-click UI does (open only fires if a
+        # second click doesn't arrive in time).
+        open_timer = QTimer(combo)
+        open_timer.setSingleShot(True)
+        open_timer.setInterval(QApplication.doubleClickInterval())
+        open_timer.timeout.connect(combo.showPopup)
+
+        def start_open_timer(event=None):
+            if combo.lineEdit().isReadOnly():
+                open_timer.start()
+
+        def enter_free_text(event=None):
+            open_timer.stop()
+            combo.lineEdit().setReadOnly(False)
+            combo.lineEdit().setCursor(Qt.IBeamCursor)
+            combo.lineEdit().selectAll()
+            combo.lineEdit().setFocus()
+
+        def exit_free_text():
+            combo.lineEdit().setReadOnly(True)
+            combo.lineEdit().setCursor(Qt.PointingHandCursor)
+            self._update_button_state()
+
+        # Bound on both the combo box itself and its line edit, so every
+        # part of the box (not just the narrow drop-down arrow strip) is
+        # a valid click target.
+        combo.mousePressEvent = start_open_timer
+        combo.mouseDoubleClickEvent = enter_free_text
+        combo.lineEdit().mousePressEvent = start_open_timer
+        combo.lineEdit().mouseDoubleClickEvent = enter_free_text
+        combo.lineEdit().editingFinished.connect(exit_free_text)
+        combo.lineEdit().textChanged.connect(lambda text: self._update_button_state())
 
         return combo
 
     def _update_button_state(self):
-        ready = all(
-            c.currentIndex() > 0
-            for c in (self.seat_combo, self.task_combo, self.country_combo)
+        combos = (
+            getattr(self, "seat_combo", None),
+            getattr(self, "task_combo", None),
+            getattr(self, "country_combo", None),
         )
-        self.add_button.setEnabled(ready)
+        if not all(combos):
+            return  # still under construction — nothing to update yet
+        self.add_button.setEnabled(all(c.currentText().strip() for c in combos))
 
     def _on_add_clicked(self):
         person = Person(
