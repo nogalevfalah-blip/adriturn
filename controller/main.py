@@ -1,5 +1,6 @@
 import sys
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -101,10 +102,10 @@ class PersonCard(QWidget):
 
 
 class PersonListWidget(QListWidget):
-    def __init__(self, line_id, on_move):
+    def __init__(self, line_id, controller):
         super().__init__()
         self.line_id = line_id
-        self.on_move = on_move
+        self.controller = controller
         self.setLayoutDirection(Qt.RightToLeft)
         self.setDragDropMode(QAbstractItemView.DragDrop)
         self.setDragEnabled(True)
@@ -122,7 +123,11 @@ class PersonListWidget(QListWidget):
         mime.setData(MIME_TYPE, f"{self.line_id}::{person_id}".encode("utf-8"))
         drag = QDrag(self)
         drag.setMimeData(mime)
-        drag.exec(Qt.MoveAction)
+        # exec() runs its own nested event loop for the whole drag — mark
+        # the controller busy so nothing (the poll timer, in particular)
+        # rebuilds/destroys widgets while it's live. See _busy().
+        with self.controller._busy():
+            drag.exec(Qt.MoveAction)
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasFormat(MIME_TYPE):
@@ -140,8 +145,21 @@ class PersonListWidget(QListWidget):
         from_line_id, person_id = raw.split("::", 1)
         row = self.indexAt(event.position().toPoint()).row()
         to_index = row if row != -1 else self.count()
+        to_line_id = self.line_id
+        controller = self.controller
         event.acceptProposedAction()
-        self.on_move(from_line_id, person_id, self.line_id, to_index)
+        # DO NOT call move_person() here directly. We're inside dropEvent,
+        # which fires from within QDrag.exec()'s own nested event loop — the
+        # drag SOURCE widget (possibly this very column) still has that
+        # exec() call live on its stack. move_person() rebuilds columns and
+        # calls deleteLater() on them; doing that before exec() returns
+        # would destroy the source widget out from under its own
+        # still-running call — a use-after-free crash. Deferring to the
+        # next event-loop tick, on top of the busy-guard in render()/
+        # _refresh_columns(), makes sure exec() has fully returned first.
+        QTimer.singleShot(
+            0, lambda: controller.move_person(from_line_id, person_id, to_line_id, to_index)
+        )
 
 
 class LineColumn(QWidget):
@@ -184,7 +202,7 @@ class LineColumn(QWidget):
 
         layout.addLayout(self.header_row)
 
-        self.list_widget = PersonListWidget(line.id, controller.move_person)
+        self.list_widget = PersonListWidget(line.id, controller)
         layout.addWidget(self.list_widget, 1)
 
         tier = tier_for_count(len(line.people))
@@ -229,6 +247,7 @@ class ControllerWindow(QMainWindow, FramelessResizeMixin):
         self._init_frameless_resize()
 
         self._last_mtime = None
+        self._busy_depth = 0
         self.state = load_state(state_json_path())
 
         central = QWidget()
@@ -330,7 +349,30 @@ class ControllerWindow(QMainWindow, FramelessResizeMixin):
     def card_for_in_list(self, person, line_id, tier):
         return PersonCard(person, lambda pid=person.id, lid=line_id: self.delete_person(lid, pid), tier)
 
+    @contextmanager
+    def _busy(self):
+        """Mark a modal/nested-event-loop operation (a drag, a QMessageBox,
+        QInputDialog.getItem, ...) as in progress. While any of these is
+        live, render()/_refresh_columns() must not destroy widgets — the
+        exact same use-after-free class of crash applies to all of them,
+        not just dragging: the 1.5s poll timer fires during nested loops
+        too, and rebuilding the column a dialog/drag is still using out
+        from under it is what was crashing the app. Reentrant (nested
+        _busy() blocks are fine) since a dialog could in principle open
+        during another's callback."""
+        self._busy_depth += 1
+        try:
+            yield
+        finally:
+            self._busy_depth -= 1
+
     def render(self):
+        """Full rebuild: every column destroyed and recreated. Needed only
+        when the number/order of columns changes (add/delete line, or a
+        reload from disk) — see _refresh_columns for the lighter path."""
+        if self._busy_depth > 0:
+            QTimer.singleShot(30, self.render)
+            return
         while self.columns_layout.count():
             item = self.columns_layout.takeAt(0)
             widget = item.widget()
@@ -340,6 +382,33 @@ class ControllerWindow(QMainWindow, FramelessResizeMixin):
         for index, line in enumerate(self.state.lines):
             color_key = COLUMN_PALETTE[index % len(COLUMN_PALETTE)]
             self.columns_layout.addWidget(LineColumn(line, self, color_key), 1)
+
+        self._last_mtime = mtime_or_none(state_json_path())
+
+    def _refresh_columns(self, line_ids):
+        """Rebuild just the given columns in place. Moves/deletes/renames
+        never change how many columns exist or their order, so there's no
+        reason to tear down and recreate every other column too — lighter
+        and less flicker than a full render()."""
+        if self._busy_depth > 0:
+            QTimer.singleShot(30, lambda: self._refresh_columns(line_ids))
+            return
+        for i in range(self.columns_layout.count()):
+            widget = self.columns_layout.itemAt(i).widget()
+            if not isinstance(widget, LineColumn) or widget.line.id not in line_ids:
+                continue
+            state_index = next(
+                (idx for idx, l in enumerate(self.state.lines) if l.id == widget.line.id), None
+            )
+            if state_index is None:
+                self.render()  # column no longer exists — fall back to a full rebuild
+                return
+            line = self.state.lines[state_index]
+            color_key = COLUMN_PALETTE[state_index % len(COLUMN_PALETTE)]
+            new_widget = LineColumn(line, self, color_key)
+            self.columns_layout.removeWidget(widget)
+            widget.deleteLater()
+            self.columns_layout.insertWidget(i, new_widget, 1)
 
         self._last_mtime = mtime_or_none(state_json_path())
 
@@ -376,7 +445,7 @@ class ControllerWindow(QMainWindow, FramelessResizeMixin):
                 idx = max(0, min(to_index, len(line.people)))
                 line.people.insert(idx, person)
                 break
-        self.render()
+        self._refresh_columns({from_line_id, to_line_id})
         self._persist_async()
 
     def rename_line(self, line_id, new_name):
@@ -384,7 +453,7 @@ class ControllerWindow(QMainWindow, FramelessResizeMixin):
             if line.id == line_id:
                 line.name = new_name
                 break
-        self.render()
+        self._refresh_columns({line_id})
         self._persist_async()
 
     def add_line(self):
@@ -393,72 +462,79 @@ class ControllerWindow(QMainWindow, FramelessResizeMixin):
         self._persist_async()
 
     def delete_line(self, line_id):
-        if len(self.state.lines) <= 1:
-            QMessageBox.warning(self, "מחיקת תור", "לא ניתן למחוק את התור האחרון.")
-            return
-        line = next((l for l in self.state.lines if l.id == line_id), None)
-        if line is None:
-            return
-
-        if line.people:
-            other_lines = [l for l in self.state.lines if l.id != line_id]
-            box = QMessageBox(self)
-            box.setWindowTitle("מחיקת תור")
-            box.setText(f'התור "{line.name}" מכיל {len(line.people)} אנשים. מה לעשות איתם?')
-            move_btn = box.addButton("העבר לתור אחר", QMessageBox.ActionRole)
-            delete_people_btn = box.addButton("מחק גם אותם", QMessageBox.DestructiveRole)
-            box.addButton("ביטול", QMessageBox.RejectRole)
-            box.exec()
-            clicked = box.clickedButton()
-
-            if clicked == move_btn:
-                if len(other_lines) == 1:
-                    target_id = other_lines[0].id
-                else:
-                    names = [l.name for l in other_lines]
-                    name, ok = QInputDialog.getItem(
-                        self, "העברת אנשים", "לאיזה תור להעביר אותם?", names, 0, False
-                    )
-                    if not ok:
-                        return
-                    target_id = next(l.id for l in other_lines if l.name == name)
-                dst = next((l for l in self.state.lines if l.id == target_id), None)
-                if dst is not None:
-                    dst.people.extend(line.people)
-                self.state.lines = [l for l in self.state.lines if l.id != line_id]
-                self.render()
-                self._persist_async()
+        # Everything interactive below (warning/confirm/getItem) opens its
+        # own nested event loop — _busy() keeps the poll timer from
+        # rebuilding widgets while any of them is still on screen.
+        with self._busy():
+            if len(self.state.lines) <= 1:
+                QMessageBox.warning(self, "מחיקת תור", "לא ניתן למחוק את התור האחרון.")
                 return
-            elif clicked != delete_people_btn:
-                return  # cancel
+            line = next((l for l in self.state.lines if l.id == line_id), None)
+            if line is None:
+                return
 
-        self.state.lines = [l for l in self.state.lines if l.id != line_id]
-        self.render()
-        self._persist_async()
+            if line.people:
+                other_lines = [l for l in self.state.lines if l.id != line_id]
+                box = QMessageBox(self)
+                box.setWindowTitle("מחיקת תור")
+                box.setText(f'התור "{line.name}" מכיל {len(line.people)} אנשים. מה לעשות איתם?')
+                move_btn = box.addButton("העבר לתור אחר", QMessageBox.ActionRole)
+                delete_people_btn = box.addButton("מחק גם אותם", QMessageBox.DestructiveRole)
+                box.addButton("ביטול", QMessageBox.RejectRole)
+                box.exec()
+                clicked = box.clickedButton()
+
+                if clicked == move_btn:
+                    if len(other_lines) == 1:
+                        target_id = other_lines[0].id
+                    else:
+                        names = [l.name for l in other_lines]
+                        name, ok = QInputDialog.getItem(
+                            self, "העברת אנשים", "לאיזה תור להעביר אותם?", names, 0, False
+                        )
+                        if not ok:
+                            return
+                        target_id = next(l.id for l in other_lines if l.name == name)
+                    dst = next((l for l in self.state.lines if l.id == target_id), None)
+                    if dst is not None:
+                        dst.people.extend(line.people)
+                    self.state.lines = [l for l in self.state.lines if l.id != line_id]
+                    self.render()
+                    self._persist_async()
+                    return
+                elif clicked != delete_people_btn:
+                    return  # cancel
+
+            self.state.lines = [l for l in self.state.lines if l.id != line_id]
+            self.render()
+            self._persist_async()
 
     def delete_person(self, line_id, person_id):
         for line in self.state.lines:
             if line.id == line_id:
                 line.people = [p for p in line.people if p.id != person_id]
                 break
-        self.render()
+        self._refresh_columns({line_id})
         self._persist_async()
 
     def delete_all(self):
-        reply = QMessageBox.question(
-            self,
-            "מחיקת הכל",
-            "למחוק את כל האנשים מכל התורים?",
-            QMessageBox.Yes | QMessageBox.No,
-        )
-        if reply != QMessageBox.Yes:
-            return
+        with self._busy():
+            reply = QMessageBox.question(
+                self,
+                "מחיקת הכל",
+                "למחוק את כל האנשים מכל התורים?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
         for line in self.state.lines:
             line.people = []
         self.render()
         self._persist_async()
 
     def poll_refresh(self):
+        if self._busy_depth > 0:
+            return  # a drag or dialog is live; try again next tick
         mtime = mtime_or_none(state_json_path())
         if mtime != self._last_mtime:
             self.state = load_state(state_json_path())
