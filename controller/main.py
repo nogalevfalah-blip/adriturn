@@ -1,4 +1,5 @@
 import sys
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -26,7 +27,7 @@ from PySide6.QtWidgets import (
 from shared.frameless import FramelessResizeMixin
 from shared.models import Line
 from shared.paths import state_json_path, state_lock_path
-from shared.storage import load_state, mtime_or_none, modify_state
+from shared.storage import load_state, mtime_or_none, save_dict
 from shared.theme import COLORS, COLUMN_HEADING, COLUMN_PALETTE, FONT_BODY, FONT_DISPLAY, app_stylesheet, load_fonts
 from shared.titlebar import TitleBar
 
@@ -342,40 +343,54 @@ class ControllerWindow(QMainWindow, FramelessResizeMixin):
 
         self._last_mtime = mtime_or_none(state_json_path())
 
+    def _persist_async(self):
+        """Save the current in-memory state to disk on a background thread.
+        The lock-acquire-with-retry + network file write used to run
+        synchronously on the UI thread on every drag/delete/rename — over a
+        real network share that's easily hundreds of ms to seconds, which is
+        exactly what made dragging feel stuck. The UI already reflects the
+        change (render() runs first, immediately); this just makes it
+        durable without blocking anything. The snapshot is taken here, on
+        the main thread, so the background thread never touches the live
+        State object while the UI thread might still be mutating it."""
+        snapshot = self.state.to_dict()
+        threading.Thread(
+            target=save_dict,
+            args=(state_json_path(), state_lock_path(), snapshot),
+            daemon=True,
+        ).start()
+
     def move_person(self, from_line_id, person_id, to_line_id, to_index):
-        with modify_state(state_json_path(), state_lock_path()) as state:
-            person = None
-            for line in state.lines:
-                if line.id == from_line_id:
-                    for i, p in enumerate(line.people):
-                        if p.id == person_id:
-                            person = line.people.pop(i)
-                            break
-                    break
-            if person is None:
-                return
-            for line in state.lines:
-                if line.id == to_line_id:
-                    idx = max(0, min(to_index, len(line.people)))
-                    line.people.insert(idx, person)
-                    break
-            self.state = state
+        person = None
+        for line in self.state.lines:
+            if line.id == from_line_id:
+                for i, p in enumerate(line.people):
+                    if p.id == person_id:
+                        person = line.people.pop(i)
+                        break
+                break
+        if person is None:
+            return
+        for line in self.state.lines:
+            if line.id == to_line_id:
+                idx = max(0, min(to_index, len(line.people)))
+                line.people.insert(idx, person)
+                break
         self.render()
+        self._persist_async()
 
     def rename_line(self, line_id, new_name):
-        with modify_state(state_json_path(), state_lock_path()) as state:
-            for line in state.lines:
-                if line.id == line_id:
-                    line.name = new_name
-                    break
-            self.state = state
+        for line in self.state.lines:
+            if line.id == line_id:
+                line.name = new_name
+                break
         self.render()
+        self._persist_async()
 
     def add_line(self):
-        with modify_state(state_json_path(), state_lock_path()) as state:
-            state.lines.append(Line(name=f"תור {len(state.lines) + 1}"))
-            self.state = state
+        self.state.lines.append(Line(name=f"תור {len(self.state.lines) + 1}"))
         self.render()
+        self._persist_async()
 
     def delete_line(self, line_id):
         if len(self.state.lines) <= 1:
@@ -407,31 +422,27 @@ class ControllerWindow(QMainWindow, FramelessResizeMixin):
                     if not ok:
                         return
                     target_id = next(l.id for l in other_lines if l.name == name)
-                with modify_state(state_json_path(), state_lock_path()) as state:
-                    src = next((l for l in state.lines if l.id == line_id), None)
-                    dst = next((l for l in state.lines if l.id == target_id), None)
-                    if src is not None and dst is not None:
-                        dst.people.extend(src.people)
-                    state.lines = [l for l in state.lines if l.id != line_id]
-                    self.state = state
+                dst = next((l for l in self.state.lines if l.id == target_id), None)
+                if dst is not None:
+                    dst.people.extend(line.people)
+                self.state.lines = [l for l in self.state.lines if l.id != line_id]
                 self.render()
+                self._persist_async()
                 return
             elif clicked != delete_people_btn:
                 return  # cancel
 
-        with modify_state(state_json_path(), state_lock_path()) as state:
-            state.lines = [l for l in state.lines if l.id != line_id]
-            self.state = state
+        self.state.lines = [l for l in self.state.lines if l.id != line_id]
         self.render()
+        self._persist_async()
 
     def delete_person(self, line_id, person_id):
-        with modify_state(state_json_path(), state_lock_path()) as state:
-            for line in state.lines:
-                if line.id == line_id:
-                    line.people = [p for p in line.people if p.id != person_id]
-                    break
-            self.state = state
+        for line in self.state.lines:
+            if line.id == line_id:
+                line.people = [p for p in line.people if p.id != person_id]
+                break
         self.render()
+        self._persist_async()
 
     def delete_all(self):
         reply = QMessageBox.question(
@@ -442,11 +453,10 @@ class ControllerWindow(QMainWindow, FramelessResizeMixin):
         )
         if reply != QMessageBox.Yes:
             return
-        with modify_state(state_json_path(), state_lock_path()) as state:
-            for line in state.lines:
-                line.people = []
-            self.state = state
+        for line in self.state.lines:
+            line.people = []
         self.render()
+        self._persist_async()
 
     def poll_refresh(self):
         mtime = mtime_or_none(state_json_path())

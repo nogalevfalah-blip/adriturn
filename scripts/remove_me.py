@@ -38,7 +38,7 @@ def main():
     base_dir = Path(__file__).resolve().parent
     state_path = base_dir / "data" / "state.json"
     lock_path = base_dir / "data" / "state.json.lock"
-    username = getpass.getuser()
+    username = getpass.getuser().lower()
 
     removed = 0
     try:
@@ -53,7 +53,9 @@ def main():
             for line in state.get("lines", []):
                 people = line.get("people", [])
                 before = len(people)
-                line["people"] = [p for p in people if p.get("username") != username]
+                line["people"] = [
+                    p for p in people if (p.get("username") or "").lower() != username
+                ]
                 removed += before - len(line["people"])
 
             tmp_path = state_path.with_suffix(state_path.suffix + ".tmp")

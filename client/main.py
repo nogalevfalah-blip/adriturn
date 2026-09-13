@@ -174,7 +174,10 @@ class ClientWindow(QWidget, FramelessResizeMixin):
 
         self.username = getpass.getuser()
         usernames = load_json(usernames_json_path(), {})
-        mapped = usernames.get(self.username)
+        # Windows usernames are case-insensitive (T8197 == t8197), so match
+        # the same way rather than requiring an exact-case key in the file.
+        usernames_ci = {k.lower(): v for k, v in usernames.items()}
+        mapped = usernames_ci.get(self.username.lower())
 
         if mapped and mapped.strip().lower() == SHARED_USER_MARKER:
             self.display_name = self._ask_for_name()
