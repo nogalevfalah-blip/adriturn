@@ -1,18 +1,11 @@
 """Path resolution shared by both exes.
 
-config/ and data/ are resolved relative to the running exe (or script, in
-dev) so copying the whole AdriTurn folder onto a network share "just works"
-from any PC. usernames.json is the one exception: it lives at a fixed
-absolute path, independent of where the exe copy sits.
+config/, data/, and usernames.json are all resolved relative to the running
+exe (or script, in dev) so copying the whole AdriTurn folder onto a network
+share "just works" from any PC, with no per-machine path to configure.
 """
 import sys
 from pathlib import Path
-
-# TODO: point this at the real network path once it's on the closed QA
-# network (e.g. r"\\server\share\AdriTurn\usernames.json"). Left pointing at
-# the local dist/ folder for now so the bundled exes have something to read
-# out of the box.
-USERNAMES_JSON_PATH = Path(r"C:\GIT\AdriTurn\dist\usernames.json")
 
 
 def base_dir() -> Path:
@@ -23,6 +16,10 @@ def base_dir() -> Path:
 
 def options_json_path() -> Path:
     return base_dir() / "config" / "options.json"
+
+
+def usernames_json_path() -> Path:
+    return base_dir() / "usernames.json"
 
 
 def state_json_path() -> Path:

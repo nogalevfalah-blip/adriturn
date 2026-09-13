@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 
 from shared.frameless import FramelessResizeMixin
 from shared.models import Person
-from shared.paths import USERNAMES_JSON_PATH, options_json_path, state_json_path, state_lock_path
+from shared.paths import options_json_path, state_json_path, state_lock_path, usernames_json_path
 from shared.storage import load_json, modify_state
 from shared.theme import COLORS, FONT_BODY, FONT_DISPLAY, app_stylesheet, load_fonts
 from shared.titlebar import TitleBar
@@ -173,7 +173,7 @@ class ClientWindow(QWidget, FramelessResizeMixin):
         layout.setSpacing(10)
 
         self.username = getpass.getuser()
-        usernames = load_json(USERNAMES_JSON_PATH, {})
+        usernames = load_json(usernames_json_path(), {})
         mapped = usernames.get(self.username)
 
         if mapped and mapped.strip().lower() == SHARED_USER_MARKER:
