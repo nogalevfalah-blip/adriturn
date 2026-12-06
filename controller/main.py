@@ -48,9 +48,10 @@ CARD_TIER_MIN = dict(name=11, sub=10, pad_h=6, pad_v=4, btn=15, gap=1)
 
 
 def join_time_text(added_at):
-    """HH:MM of when the person joined the queue (added_at is an ISO string)."""
+    """'HH:MM' with 'DD/MM' on a second line, of when the person joined the queue
+    (added_at is an ISO string)."""
     try:
-        return datetime.fromisoformat(added_at).strftime("%H:%M")
+        return datetime.fromisoformat(added_at).strftime("%H:%M\n%d/%m")
     except (TypeError, ValueError):
         return ""
 
@@ -107,7 +108,10 @@ class PersonCard(QWidget):
 
         # Added last, so in the RTL layout it lands at the far left of the card.
         time_label = QLabel(join_time_text(person.added_at))
-        time_label.setToolTip("שעת הצטרפות")
+        time_label.setToolTip("תאריך ושעת הצטרפות")
+        # Digits-only text: force LTR so the RTL layout doesn't flip "06/12".
+        time_label.setLayoutDirection(Qt.LeftToRight)
+        time_label.setAlignment(Qt.AlignCenter)
         time_label.setStyleSheet(
             f"font-family: '{FONT_BODY}'; font-size: {tier['sub']}px;"
             f" font-weight: 700; color: {COLORS['text_muted']}; background: transparent;"
