@@ -1,6 +1,7 @@
 import sys
 import threading
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -39,11 +40,19 @@ POLL_INTERVAL_MS = 1500
 # a long line still fits without scrolling. (max_count, style) pairs,
 # checked in order; the last one is the floor for very long lines.
 CARD_TIERS = [
-    (3, dict(name=20, sub=12, pad_h=14, pad_v=12, btn=26, gap=4)),
-    (6, dict(name=16, sub=11, pad_h=10, pad_v=9, btn=22, gap=3)),
-    (10, dict(name=13, sub=10, pad_h=8, pad_v=6, btn=18, gap=2)),
+    (3, dict(name=20, sub=15, pad_h=14, pad_v=12, btn=26, gap=4)),
+    (6, dict(name=16, sub=13, pad_h=10, pad_v=9, btn=22, gap=3)),
+    (10, dict(name=13, sub=11, pad_h=8, pad_v=6, btn=18, gap=2)),
 ]
-CARD_TIER_MIN = dict(name=11, sub=9, pad_h=6, pad_v=4, btn=15, gap=1)
+CARD_TIER_MIN = dict(name=11, sub=10, pad_h=6, pad_v=4, btn=15, gap=1)
+
+
+def join_time_text(added_at):
+    """HH:MM of when the person joined the queue (added_at is an ISO string)."""
+    try:
+        return datetime.fromisoformat(added_at).strftime("%H:%M")
+    except (TypeError, ValueError):
+        return ""
 
 
 def tier_for_count(count):
@@ -95,6 +104,15 @@ class PersonCard(QWidget):
         )
         delete_btn.clicked.connect(lambda checked=False: on_delete())
         layout.addWidget(delete_btn)
+
+        # Added last, so in the RTL layout it lands at the far left of the card.
+        time_label = QLabel(join_time_text(person.added_at))
+        time_label.setToolTip("שעת הצטרפות")
+        time_label.setStyleSheet(
+            f"font-family: '{FONT_BODY}'; font-size: {tier['sub']}px;"
+            f" font-weight: 700; color: {COLORS['text_muted']}; background: transparent;"
+        )
+        layout.addWidget(time_label)
 
         self.setStyleSheet(
             f"background: {COLORS['card_bg']}; border-radius: 12px;"
